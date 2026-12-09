@@ -21,10 +21,16 @@ const productSchema = new mongoose.Schema(
       required: [true, "Category is required"],
       index: true,
     },
+    brand_id: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Brand",
+      default: null,
+      index: true,
+    },
     brand: {
       type: String,
-      required: [true, "Brand is required"],
       trim: true,
+      default: "",
       index: true,
     },
     description: {
@@ -99,6 +105,25 @@ const productSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    is_published: {
+      type: Boolean,
+      default: true,
+      index: true,
+    },
+    is_active: {
+      type: Boolean,
+      default: true,
+      index: true,
+    },
+    is_deleted: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    deleted_at: {
+      type: Date,
+      default: null,
+    },
     average_rating: {
       type: Number,
       default: 0,
@@ -109,11 +134,6 @@ const productSchema = new mongoose.Schema(
       type: Number,
       default: 0,
       min: 0,
-    },
-    is_active: {
-      type: Boolean,
-      default: true,
-      index: true,
     },
   },
   {

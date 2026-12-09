@@ -1,10 +1,12 @@
+// routes/categoryRoutes.js
 import { Router } from "express";
 import { body, validationResult } from "express-validator";
 import {
   getCategories,
   createCategory,
   updateCategory,
-} from "../controllers/catalogController.js";
+  softDeleteCategory,
+} from "../controllers/categoryController.js";
 import { protect, restrictTo } from "../middlewares/authMiddleware.js";
 import { AppError } from "../utils/AppError.js";
 
@@ -24,26 +26,41 @@ const validate = (req, res, next) => {
   next();
 };
 
-// Public
-router.get("/", getCategories);
+const categoryRules = [
+  body("name")
+    .trim()
+    .isLength({ min: 2, max: 80 })
+    .withMessage("Category name must be 2–80 characters"),
+  body("description")
+    .optional({ values: "falsy" })
+    .trim()
+    .isLength({ max: 400 })
+    .withMessage("Description must be under 400 characters"),
+];
 
-// Admin only
+router.get("/", getCategories);
 router.post(
   "/",
   protect,
   restrictTo("ADMIN"),
-  [body("name").trim().notEmpty().withMessage("Category name is required")],
+  categoryRules,
   validate,
   createCategory
 );
-
 router.patch(
   "/:id",
   protect,
   restrictTo("ADMIN"),
-  [body("name").optional().trim().notEmpty().withMessage("Category name cannot be empty")],
+  [
+    body("name")
+      .optional()
+      .trim()
+      .isLength({ min: 2, max: 80 })
+      .withMessage("Category name must be 2–80 characters"),
+  ],
   validate,
   updateCategory
 );
+router.delete("/:id", protect, restrictTo("ADMIN"), softDeleteCategory);
 
 export default router;

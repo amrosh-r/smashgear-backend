@@ -5,11 +5,21 @@ import Product from "../models/Product.js";
 import Address from "../models/Address.js";
 import { AppError } from "../utils/AppError.js";
 
+const MAX_QTY_PER_ITEM = 10;
+
 const generateOrderNumber = () => {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const randomPart = Math.floor(100000 + Math.random() * 900000);
   return `SG-${datePart}-${randomPart}`;
 };
+
+const isProductPurchasable = (product) =>
+  Boolean(
+    product &&
+      product.is_active !== false &&
+      product.is_published !== false &&
+      product.is_deleted !== true
+  );
 
 // POST /api/orders/checkout
 export const placeOrder = async (req, res, next) => {
@@ -18,7 +28,6 @@ export const placeOrder = async (req, res, next) => {
   try {
     const { address_id, payment_method = "COD", notes = "" } = req.body;
 
-    // 1. Resolve shipping address (explicit address_id or user's default address)
     let address = null;
     if (address_id) {
       if (!mongoose.Types.ObjectId.isValid(address_id)) {
@@ -42,7 +51,6 @@ export const placeOrder = async (req, res, next) => {
       );
     }
 
-    // 2. Load active cart
     const cart = await Cart.findOne({ user_id: req.user._id }).populate(
       "items.product_id"
     );
@@ -51,27 +59,40 @@ export const placeOrder = async (req, res, next) => {
       throw new AppError("Your cart is empty.", 400);
     }
 
-    // 3. Validate availability & prepare snapshots
     const orderItems = [];
     let subtotal = 0;
 
     for (const item of cart.items) {
       const product = item.product_id;
-      if (!product || !product.is_active) {
-        throw new AppError("One or more items in your cart are unavailable.", 400);
-      }
 
-      if (product.stock < item.quantity) {
+      if (!isProductPurchasable(product)) {
         throw new AppError(
-          `Insufficient stock for "${product.name}". Only ${product.stock} left.`,
+          "One or more items in your cart are unavailable or have been removed.",
           400
         );
       }
 
-      const unitPrice =
-        product.discount_price !== null && product.discount_price < product.price
-          ? product.discount_price
-          : product.price;
+      if (item.quantity < 1 || item.quantity > MAX_QTY_PER_ITEM) {
+        throw new AppError(
+          `Invalid quantity for "${product.name}". Maximum ${MAX_QTY_PER_ITEM} allowed per item.`,
+          400
+        );
+      }
+
+      const liveStock = Number(product.stock || 0);
+      if (liveStock < item.quantity) {
+        throw new AppError(
+          `Insufficient stock for "${product.name}". Only ${liveStock} left.`,
+          400
+        );
+      }
+
+      const basePrice = Number(product.price || 0);
+      const hasDiscount =
+        product.discount_price !== null &&
+        product.discount_price !== undefined &&
+        Number(product.discount_price) < basePrice;
+      const unitPrice = hasDiscount ? Number(product.discount_price) : basePrice;
 
       const lineTotal = unitPrice * item.quantity;
       subtotal += lineTotal;
@@ -88,12 +109,13 @@ export const placeOrder = async (req, res, next) => {
       });
     }
 
-    // 4. Atomically deduct stock per product (rollback on partial failure)
     for (const item of orderItems) {
       const updated = await Product.findOneAndUpdate(
         {
           _id: item.product_id,
-          is_active: true,
+          is_active: { $ne: false },
+          is_published: { $ne: false },
+          is_deleted: { $ne: true },
           stock: { $gte: item.quantity },
         },
         { $inc: { stock: -item.quantity } },
@@ -102,7 +124,7 @@ export const placeOrder = async (req, res, next) => {
 
       if (!updated) {
         throw new AppError(
-          `Stock changed while processing "${item.name}". Please review your cart.`,
+          `Stock or availability changed while processing "${item.name}". Please review your cart.`,
           409
         );
       }
@@ -113,11 +135,9 @@ export const placeOrder = async (req, res, next) => {
       });
     }
 
-    // Free shipping on orders >= Rs. 1500
     const shippingFee = subtotal >= 1500 ? 0 : 99;
     const totalAmount = subtotal + shippingFee;
 
-    // 5. Create Order
     const order = await Order.create({
       order_number: generateOrderNumber(),
       user_id: req.user._id,
@@ -144,7 +164,6 @@ export const placeOrder = async (req, res, next) => {
       notes,
     });
 
-    // 6. Empty the user's cart
     cart.items = [];
     await cart.save();
 
@@ -154,7 +173,6 @@ export const placeOrder = async (req, res, next) => {
       order,
     });
   } catch (err) {
-    // Restore stock if any items were deducted before an error occurred
     if (deductedItems.length > 0) {
       await Promise.all(
         deductedItems.map((d) =>
@@ -246,7 +264,6 @@ export const cancelOrder = async (req, res, next) => {
     order.cancelled_reason = reason;
     await order.save();
 
-    // Restore product stock
     await Promise.all(
       order.items.map((item) =>
         Product.findByIdAndUpdate(item.product_id, {
@@ -270,7 +287,7 @@ export const getAllOrders = async (req, res, next) => {
   try {
     const { status, page = 1, limit = 20 } = req.query;
     const filter = {};
-    if (status) filter.order_status = status.toUpperCase();
+    if (status) filter.order_status = String(status).toUpperCase();
 
     const pageNum = Math.max(1, Number(page) || 1);
     const limitNum = Math.min(50, Math.max(1, Number(limit) || 20));
@@ -289,7 +306,7 @@ export const getAllOrders = async (req, res, next) => {
       success: true,
       total,
       page: pageNum,
-      pages: Math.ceil(total / limitNum),
+      pages: Math.max(1, Math.ceil(total / limitNum)),
       orders,
     });
   } catch (err) {
@@ -318,7 +335,6 @@ export const updateOrderStatus = async (req, res, next) => {
 
     if (order_status) {
       if (order_status === "CANCELLED") {
-        // Restore stock if admin cancels an active order
         await Promise.all(
           order.items.map((item) =>
             Product.findByIdAndUpdate(item.product_id, {

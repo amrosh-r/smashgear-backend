@@ -50,9 +50,15 @@ export const updateUserProfile = async (req, res, next) => {
       throw new AppError("User not found.", 404);
     }
 
-    if (full_name !== undefined) user.full_name = full_name;
-    if (phone !== undefined) user.phone = phone;
-    if (profile_image_url !== undefined) user.profile_image_url = profile_image_url;
+    if (full_name !== undefined) {
+      user.full_name = String(full_name).trim();
+    }
+    if (phone !== undefined) {
+      user.phone = String(phone).trim();
+    }
+    if (profile_image_url !== undefined) {
+      user.profile_image_url = String(profile_image_url).trim();
+    }
 
     await user.save();
 

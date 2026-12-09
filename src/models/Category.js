@@ -1,3 +1,4 @@
+// models/Category.js
 import mongoose from "mongoose";
 
 const categorySchema = new mongoose.Schema(
@@ -6,8 +7,7 @@ const categorySchema = new mongoose.Schema(
       type: String,
       required: [true, "Category name is required"],
       trim: true,
-      unique: true,
-      maxlength: 60,
+      maxlength: 80,
     },
     slug: {
       type: String,
@@ -19,8 +19,8 @@ const categorySchema = new mongoose.Schema(
     description: {
       type: String,
       trim: true,
+      maxlength: 400,
       default: "",
-      maxlength: 300,
     },
     image_url: {
       type: String,
@@ -31,10 +31,17 @@ const categorySchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    is_deleted: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    deleted_at: {
+      type: Date,
+      default: null,
+    },
   },
-  {
-    timestamps: { createdAt: "created_at", updatedAt: "updated_at" },
-  }
+  { timestamps: true }
 );
 
 export default mongoose.model("Category", categorySchema);

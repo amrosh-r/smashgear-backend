@@ -1,12 +1,24 @@
 import mongoose from "mongoose";
 import Cart from "../models/Cart.js";
 import Product from "../models/Product.js";
+import Wishlist from "../models/Wishlist.js";
 import { AppError } from "../utils/AppError.js";
+
+const MAX_QTY_PER_ITEM = 10;
+
+const isProductPurchasable = (product) =>
+  Boolean(
+    product &&
+      !product.is_deleted &&
+      product.is_published !== false &&
+      product.is_active !== false
+  );
 
 const buildCartResponse = async (userId) => {
   let cart = await Cart.findOne({ user_id: userId }).populate({
     path: "items.product_id",
-    select: "name slug brand price discount_price stock images specs is_active",
+    select:
+      "name slug brand price discount_price stock images specs is_active is_published is_deleted",
   });
 
   if (!cart) {
@@ -16,55 +28,81 @@ const buildCartResponse = async (userId) => {
       mrp_total: 0,
       discount_total: 0,
       subtotal: 0,
+      max_qty_per_item: MAX_QTY_PER_ITEM,
+      has_invalid_items: false,
+      can_checkout: false,
     };
-  }
-
-  // Remove any items whose product was deleted or deactivated
-  const validItems = cart.items.filter(
-    (item) => item.product_id && item.product_id.is_active
-  );
-
-  if (validItems.length !== cart.items.length) {
-    cart.items = validItems;
-    await cart.save();
   }
 
   let itemCount = 0;
   let mrpTotal = 0;
   let subtotal = 0;
+  let hasInvalidItems = false;
 
-  const formattedItems = validItems.map((item) => {
+  const formattedItems = cart.items.map((item) => {
     const product = item.product_id;
-    const effectivePrice =
-      product.discount_price !== null && product.discount_price < product.price
-        ? product.discount_price
-        : product.price;
+    const available = isProductPurchasable(product);
+    const stock = available ? Math.max(0, Number(product?.stock || 0)) : 0;
+    const maxAllowed = Math.min(MAX_QTY_PER_ITEM, stock);
+    const inStock = available && stock >= item.quantity && item.quantity <= MAX_QTY_PER_ITEM;
 
-    const lineMrp = product.price * item.quantity;
+    if (!available || !inStock || item.quantity < 1) {
+      hasInvalidItems = true;
+    }
+
+    const basePrice = Number(product?.price || 0);
+    const rawDiscount =
+      product?.discount_price !== null &&
+      product?.discount_price !== undefined &&
+      Number(product.discount_price) < basePrice
+        ? Number(product.discount_price)
+        : null;
+    const effectivePrice = rawDiscount !== null ? rawDiscount : basePrice;
+
+    const lineMrp = basePrice * item.quantity;
     const lineTotal = effectivePrice * item.quantity;
 
-    itemCount += item.quantity;
-    mrpTotal += lineMrp;
-    subtotal += lineTotal;
+    if (available && inStock) {
+      itemCount += item.quantity;
+      mrpTotal += lineMrp;
+      subtotal += lineTotal;
+    }
+
+    let statusMessage = "";
+    if (!available) {
+      statusMessage = "Product is currently unavailable or removed.";
+    } else if (stock < 1) {
+      statusMessage = "Out of stock.";
+    } else if (item.quantity > stock) {
+      statusMessage = `Only ${stock} unit(s) available in stock.`;
+    } else if (item.quantity > MAX_QTY_PER_ITEM) {
+      statusMessage = `Maximum ${MAX_QTY_PER_ITEM} units allowed per item.`;
+    }
 
     return {
       item_id: item._id,
-      product: {
-        id: product._id,
-        name: product.name,
-        slug: product.slug,
-        brand: product.brand,
-        price: product.price,
-        discount_price: product.discount_price,
-        effective_price: effectivePrice,
-        stock: product.stock,
-        image: product.images?.[0] || "",
-        specs: product.specs,
-      },
+      product: product
+        ? {
+            id: product._id,
+            name: product.name,
+            slug: product.slug,
+            brand: product.brand,
+            price: basePrice,
+            discount_price: rawDiscount,
+            effective_price: effectivePrice,
+            stock,
+            image: product.images?.[0] || "",
+            specs: product.specs,
+            is_available: available,
+          }
+        : null,
       quantity: item.quantity,
+      max_allowed_qty: maxAllowed,
       string_tension_lbs: item.string_tension_lbs,
       line_total: lineTotal,
-      in_stock: product.stock >= item.quantity,
+      in_stock: inStock,
+      is_valid: available && inStock && item.quantity >= 1,
+      status_message: statusMessage,
     };
   });
 
@@ -72,8 +110,11 @@ const buildCartResponse = async (userId) => {
     items: formattedItems,
     item_count: itemCount,
     mrp_total: mrpTotal,
-    discount_total: mrpTotal - subtotal,
+    discount_total: Math.max(0, mrpTotal - subtotal),
     subtotal,
+    max_qty_per_item: MAX_QTY_PER_ITEM,
+    has_invalid_items: hasInvalidItems,
+    can_checkout: formattedItems.length > 0 && !hasInvalidItems,
   };
 };
 
@@ -99,18 +140,28 @@ export const addToCart = async (req, res, next) => {
       throw new AppError("Invalid product ID.", 400);
     }
 
-    const product = await Product.findOne({ _id: product_id, is_active: true });
-    if (!product) {
-      throw new AppError("Product not found or unavailable.", 404);
+    const qtyToAdd = Math.floor(Number(quantity));
+    if (Number.isNaN(qtyToAdd) || qtyToAdd < 1) {
+      throw new AppError("Quantity must be at least 1.", 400);
+    }
+    if (qtyToAdd > MAX_QTY_PER_ITEM) {
+      throw new AppError(
+        `Maximum ${MAX_QTY_PER_ITEM} units allowed per item.`,
+        400
+      );
     }
 
-    if (product.stock < 1) {
+    const product = await Product.findById(product_id);
+    if (!isProductPurchasable(product)) {
+      throw new AppError("Product not found or currently unavailable.", 404);
+    }
+
+    if (Number(product.stock || 0) < 1) {
       throw new AppError("This product is currently out of stock.", 400);
     }
 
-    const qtyToAdd = Number(quantity);
     if (string_tension_lbs && product.specs?.max_tension_lbs) {
-      if (Number(string_tension_lbs) > product.specs.max_tension_lbs) {
+      if (Number(string_tension_lbs) > Number(product.specs.max_tension_lbs)) {
         throw new AppError(
           `Requested tension exceeds this racket's max tension (${product.specs.max_tension_lbs} lbs).`,
           400
@@ -131,7 +182,13 @@ export const addToCart = async (req, res, next) => {
 
     if (existingIndex > -1) {
       const updatedQty = cart.items[existingIndex].quantity + qtyToAdd;
-      if (updatedQty > product.stock) {
+      if (updatedQty > MAX_QTY_PER_ITEM) {
+        throw new AppError(
+          `Maximum ${MAX_QTY_PER_ITEM} units allowed per item.`,
+          400
+        );
+      }
+      if (updatedQty > Number(product.stock || 0)) {
         throw new AppError(
           `Only ${product.stock} unit(s) available in stock.`,
           400
@@ -139,7 +196,7 @@ export const addToCart = async (req, res, next) => {
       }
       cart.items[existingIndex].quantity = updatedQty;
     } else {
-      if (qtyToAdd > product.stock) {
+      if (qtyToAdd > Number(product.stock || 0)) {
         throw new AppError(
           `Only ${product.stock} unit(s) available in stock.`,
           400
@@ -153,6 +210,13 @@ export const addToCart = async (req, res, next) => {
     }
 
     await cart.save();
+
+    // Remove product from wishlist once added to cart
+    await Wishlist.updateOne(
+      { user_id: req.user._id },
+      { $pull: { products: product_id } }
+    );
+
     const cartSummary = await buildCartResponse(req.user._id);
 
     return res.status(200).json({
@@ -185,20 +249,26 @@ export const updateCartItem = async (req, res, next) => {
       throw new AppError("Item not found in cart.", 404);
     }
 
-    const product = await Product.findOne({
-      _id: item.product_id,
-      is_active: true,
-    });
-    if (!product) {
+    const product = await Product.findById(item.product_id);
+    if (!isProductPurchasable(product)) {
       throw new AppError("Product is no longer available.", 404);
     }
 
     if (quantity !== undefined) {
-      const nextQty = Number(quantity);
+      const nextQty = Math.floor(Number(quantity));
+      if (Number.isNaN(nextQty)) {
+        throw new AppError("Invalid quantity value.", 400);
+      }
       if (nextQty <= 0) {
         item.deleteOne();
       } else {
-        if (nextQty > product.stock) {
+        if (nextQty > MAX_QTY_PER_ITEM) {
+          throw new AppError(
+            `Maximum ${MAX_QTY_PER_ITEM} units allowed per item.`,
+            400
+          );
+        }
+        if (nextQty > Number(product.stock || 0)) {
           throw new AppError(
             `Only ${product.stock} unit(s) available in stock.`,
             400
@@ -212,7 +282,7 @@ export const updateCartItem = async (req, res, next) => {
       if (
         string_tension_lbs !== null &&
         product.specs?.max_tension_lbs &&
-        Number(string_tension_lbs) > product.specs.max_tension_lbs
+        Number(string_tension_lbs) > Number(product.specs.max_tension_lbs)
       ) {
         throw new AppError(
           `Requested tension exceeds this racket's max tension (${product.specs.max_tension_lbs} lbs).`,

@@ -47,8 +47,15 @@ router.patch(
       .withMessage("Enter a valid 10-digit Indian mobile number"),
     body("profile_image_url")
       .optional({ values: "falsy" })
-      .isURL()
-      .withMessage("Enter a valid image URL"),
+      .custom((value) => {
+        const isHttpUrl = /^https?:\/\/.+/i.test(value);
+        const isBase64Image =
+          /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(value);
+        if (!isHttpUrl && !isBase64Image) {
+          throw new Error("Enter a valid image URL");
+        }
+        return true;
+      }),
   ],
   validate,
   updateUserProfile

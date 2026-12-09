@@ -2,8 +2,12 @@ import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { OAuth2Client } from 'google-auth-library';
 import User from '../models/User.js';
+import PendingRegistration from '../models/PendingRegistration.js';
 import { AppError } from '../utils/AppError.js';
 import { createAndSendOtp, verifyOtpCode } from '../utils/otpService.js';
+
+const VALID_NAME_REGEX =
+  /^[A-Za-z\u0D00-\u0D7F]+(?:[ .'-][A-Za-z\u0D00-\u0D7F]+)*$/;
 
 const STRONG_PASSWORD_REGEX =
   /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&#])[A-Za-z\d@$!%*?&#]{8,}$/;
@@ -48,36 +52,47 @@ const sendAuthResponse = (res, user, statusCode, message) => {
 export const register = async (req, res, next) => {
   try {
     const { full_name, email, password, phone } = req.body;
-    const normalizedEmail = email.toLowerCase().trim();
+    const trimmedName = String(full_name || '').trim();
+    const normalizedEmail = String(email || '').toLowerCase().trim();
+
+    if (
+      trimmedName.length < 2 ||
+      trimmedName.length > 80 ||
+      !VALID_NAME_REGEX.test(trimmedName)
+    ) {
+      throw new AppError(
+        'Please enter a valid full name using letters only.',
+        400
+      );
+    }
 
     if (!STRONG_PASSWORD_REGEX.test(password || '')) {
       throw new AppError(STRONG_PASSWORD_MSG, 400);
     }
 
     const existingUser = await User.findOne({ email: normalizedEmail });
-    if (existingUser && existingUser.is_verified) {
+    if (existingUser) {
       throw new AppError('An account with this email already exists.', 409);
     }
 
-    let user = existingUser;
-    if (!user) {
-      user = await User.create({
-        full_name,
-        email: normalizedEmail,
-        password_hash: password,
-        phone: phone || undefined,
-        role: 'CUSTOMER',
-        is_verified: false,
-      });
-    } else {
-      user.full_name = full_name;
-      user.password_hash = password;
-      if (phone) user.phone = phone;
-      await user.save();
-    }
+    const pendingExpiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15 mins
+
+    const pending = await PendingRegistration.findOneAndUpdate(
+      { email: normalizedEmail },
+      {
+        $set: {
+          full_name: trimmedName,
+          email: normalizedEmail,
+          password_hash: password,
+          ...(phone ? { phone: String(phone).trim() } : { $unset: { phone: '' } }),
+          expiresAt: pendingExpiresAt,
+        },
+      },
+      { upsert: true, new: true }
+    );
 
     const otpMeta = await createAndSendOtp({
-      userId: user._id,
+      userId: pending._id,
       targetEmail: normalizedEmail,
       purpose: 'REGISTRATION',
     });
@@ -100,7 +115,7 @@ export const register = async (req, res, next) => {
 export const verifyRegistrationOtp = async (req, res, next) => {
   try {
     const { email, otp } = req.body;
-    const normalizedEmail = email.toLowerCase().trim();
+    const normalizedEmail = String(email || '').toLowerCase().trim();
 
     await verifyOtpCode({
       targetEmail: normalizedEmail,
@@ -109,15 +124,30 @@ export const verifyRegistrationOtp = async (req, res, next) => {
       consume: true,
     });
 
-    const user = await User.findOneAndUpdate(
-      { email: normalizedEmail },
-      { $set: { is_verified: true } },
-      { new: true }
-    );
-
-    if (!user) {
-      throw new AppError('User not found.', 404);
+    const pending = await PendingRegistration.findOne({ email: normalizedEmail });
+    if (!pending) {
+      throw new AppError(
+        'Registration session expired or not found. Please register again.',
+        400
+      );
     }
+
+    let user = await User.findOne({ email: normalizedEmail });
+    if (!user) {
+      user = await User.create({
+        full_name: pending.full_name,
+        email: pending.email,
+        password_hash: pending.password_hash,
+        ...(pending.phone ? { phone: pending.phone } : {}),
+        role: 'CUSTOMER',
+        is_verified: true,
+      });
+    } else if (!user.is_verified) {
+      user.is_verified = true;
+      await user.save();
+    }
+
+    await PendingRegistration.deleteOne({ _id: pending._id });
 
     return sendAuthResponse(res, user, 200, 'Account verified successfully.');
   } catch (err) {
@@ -129,18 +159,23 @@ export const verifyRegistrationOtp = async (req, res, next) => {
 export const resendRegistrationOtp = async (req, res, next) => {
   try {
     const { email } = req.body;
-    const normalizedEmail = email.toLowerCase().trim();
+    const normalizedEmail = String(email || '').toLowerCase().trim();
 
-    const user = await User.findOne({ email: normalizedEmail });
-    if (!user) {
-      throw new AppError('No registration found for this email.', 404);
-    }
-    if (user.is_verified) {
+    const existingUser = await User.findOne({ email: normalizedEmail });
+    if (existingUser?.is_verified) {
       throw new AppError('Account is already verified.', 400);
     }
 
+    const pending = await PendingRegistration.findOne({ email: normalizedEmail });
+    if (!pending) {
+      throw new AppError('No pending registration found for this email.', 404);
+    }
+
+    pending.expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+    await pending.save();
+
     const otpMeta = await createAndSendOtp({
-      userId: user._id,
+      userId: pending._id,
       targetEmail: normalizedEmail,
       purpose: 'REGISTRATION',
     });
@@ -163,7 +198,7 @@ export const resendRegistrationOtp = async (req, res, next) => {
 export const login = async (req, res, next) => {
   try {
     const { email, password } = req.body;
-    const normalizedEmail = email.toLowerCase().trim();
+    const normalizedEmail = String(email || '').toLowerCase().trim();
 
     const user = await User.findOne({ email: normalizedEmail });
 
@@ -207,7 +242,8 @@ export const googleLogin = async (req, res, next) => {
 
     const payload = ticket.getPayload();
     const email = payload?.email?.toLowerCase().trim();
-    const fullName = payload?.name || email?.split('@')[0] || 'SmashGear Player';
+    const fullName =
+      String(payload?.name || email?.split('@')[0] || 'SmashGear Player').trim();
 
     if (!email || !payload?.email_verified) {
       throw new AppError('Google account email is not verified.', 400);
@@ -277,7 +313,7 @@ export const getMe = async (req, res, next) => {
 export const forgotPassword = async (req, res, next) => {
   try {
     const { email } = req.body;
-    const normalizedEmail = email.toLowerCase().trim();
+    const normalizedEmail = String(email || '').toLowerCase().trim();
 
     const user = await User.findOne({ email: normalizedEmail });
 
@@ -316,7 +352,7 @@ export const forgotPassword = async (req, res, next) => {
 export const resetPassword = async (req, res, next) => {
   try {
     const { email, otp, new_password } = req.body;
-    const normalizedEmail = email.toLowerCase().trim();
+    const normalizedEmail = String(email || '').toLowerCase().trim();
 
     if (!STRONG_PASSWORD_REGEX.test(new_password || '')) {
       throw new AppError(STRONG_PASSWORD_MSG, 400);
